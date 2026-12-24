@@ -82,6 +82,13 @@ table.pt{width:100%;border-collapse:collapse;font-size:12px}
 <script>
 let ROUTES=['001C','001D','323C','323D','402C','402D','452A','452B','452C','452D','454A','454B','454D','503A','503B','503C','503D','901C','901D'];
 const BASE_PRICES={'001C':1140,'001D':1040,'323C':1070,'323D':1070,'402C':1160,'402D':930,'452A':1100,'452B':1100,'452C':1150,'452D':1150,'454A':1110,'454B':1150,'454D':1110,'503A':1080,'503B':1080,'503C':1060,'503D':1060,'901C':1020,'901D':1020};
+// 이름만 바뀐 노선(PDD 2026-12-30부터, 금액은 그대로): 새 노선 → 예전 노선
+// 새 노선에 따로 정한 값이 없으면 기본 단가·변경 단가·기사별 조정액을 예전 노선에서 이어받습니다.
+const RENAMED_ROUTES={'852A':'452A','852B':'452B','852C':'452C','852D':'452D','854A':'454A','854B':'454B','854D':'454D','501C':'001C','501D':'001D','591C':'901C','591D':'901D'};
+function inheritRenamed(m){
+  if(m)Object.entries(RENAMED_ROUTES).forEach(([nw,old])=>{if(m[nw]===undefined&&m[old]!==undefined)m[nw]=m[old]});
+}
+inheritRenamed(BASE_PRICES);
 const ID_NAME={};
 
 let S={file:null,data:null,prices:{...BASE_PRICES},priceChange:{enabled:false,date:'',pricesAfter:{...BASE_PRICES}},drivers:[],logs:[],tab:'drivers',open:{},savedPrices:null,
@@ -124,6 +131,11 @@ async function loadDriverPrices(){
 }
 function applySavedPrices(){
   if(!S.savedPrices)return;
+  Object.entries(S.savedPrices).forEach(([k,v])=>{
+    if(k==='_basePrices')inheritRenamed(v);
+    else if(k==='_priceChange')inheritRenamed(v&&v.pricesAfter);
+    else if(!k.startsWith('_')&&v){inheritRenamed(v.adj);inheritRenamed(v.priceChange&&v.priceChange.adjAfter)}
+  });
   // BASE_PRICES → 이번 파싱에서 감지된 단가(신규 노선 포함) → 저장된 단가 순으로 병합
   // (신규 노선은 BASE_PRICES/저장된 값에 없을 수 있으므로 S.prices의 현재값을 보존해야 함)
   if(S.savedPrices._basePrices)S.prices={...BASE_PRICES,...S.prices,...S.savedPrices._basePrices};
@@ -289,7 +301,9 @@ function processDrivers(){
         if(S.prices[rt]===undefined)S.prices[rt]=cp;
         if(S.priceChange.pricesAfter[rt]===undefined)S.priceChange.pricesAfter[rt]=cp;
       });
-      addLog(`🆕 신규 노선 감지: ${newRoutes.join(', ')} — 단가표에 자동 등록되었습니다. "단가" 탭에서 금액을 확인/수정해 주세요.`,'warn');
+      const renamed=newRoutes.filter(rt=>RENAMED_ROUTES[rt]),unknown=newRoutes.filter(rt=>!RENAMED_ROUTES[rt]);
+      if(renamed.length)addLog(`이름이 바뀐 노선: ${renamed.map(rt=>RENAMED_ROUTES[rt]+'→'+rt).join(', ')} — 예전 노선의 단가와 기사별 조정액을 그대로 씁니다.`,'ok');
+      if(unknown.length)addLog(`🆕 신규 노선 감지: ${unknown.join(', ')} — 단가표에 자동 등록되었습니다. "단가" 탭에서 금액을 확인/수정해 주세요.`,'warn');
     }
   }
 

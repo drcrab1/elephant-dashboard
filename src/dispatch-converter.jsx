@@ -4,7 +4,7 @@ import { db } from './firebase';
 import { Icons } from './icons';
 import * as XLSX from 'xlsx';
 import { csvDateLabel, parseScheduleCsv, pddOf, readRouteSettings } from './schedule-data';
-import { campDriversAt, resolveCodes, routeIdentity, routeLabelBetween } from './route-changes';
+import { campDriversAt, codesForDay, resolveCodes, routeIdentity, routeLabelBetween } from './route-changes';
 import { RouteChangePanel } from './route-change-panel';
 
 const ADMIN_EMAIL = 's01025144826@gmail.com';
@@ -241,9 +241,9 @@ export const DispatchConverter = ({ user }) => {
             // 노선 변경표를 업무일(PDD) 기준으로 적용한 캠프·라우트
             const at = (camp, codes) => resolveCodes(camp, codes, pddStr, routeChanges, campNames);
             const assignments = {};
-            for (const route of routes) {
+            const workingRoutes = routes.filter(r => { const v = getCellValue(dk, r.key).trim(); return v && v !== '휴무'; });
+            for (const route of workingRoutes) {
                 const cv = getCellValue(dk, route.key);
-                if (!cv || cv === '휴무' || cv.trim() === '') continue;
                 const names = parseCellNames(cv);
                 if (route.splitCodes && names.length >= 2) {
                     const split = at(route.camp, route.splitCodes);
@@ -253,7 +253,7 @@ export const DispatchConverter = ({ user }) => {
                     });
                     continue;
                 }
-                const whole = at(route.camp, route.code.split(','));
+                const whole = at(route.camp, codesForDay(route, workingRoutes));
                 for (const name of names) {
                     const resolved = resolveDriverName(name);
                     if (resolved) assignments[resolved] = { camp: whole.camp, routeCode: whole.codes.join(',') };
@@ -674,7 +674,7 @@ export const DispatchConverter = ({ user }) => {
                             </table>
                         </div>
                         <div className="mt-4 text-xs text-gray-400 leading-relaxed">
-                            📌 자동 분배 규칙 — CD 노선에 두 명(쉼표 구분) → 앞=C, 뒤=D 자동 분배 · 452D+454B 배차 시: 452ABCD → A,B,C만 / 454ABD → A,D만 · 452D+454B 휴무 시: 452ABCD → A,B,C,D 전체 / 454ABD → A,D,B 전체
+                            📌 자동 분배 규칙 — CD 노선에 두 명(쉼표 구분) → 앞=C, 뒤=D 자동 분배 · 452D+454B 배차 시: 452ABCD → A,B,C만 / 454ABD → A,D만 · 452D+454B가 비어 있거나 휴무면: 452ABCD → A,B,C,D 전체 / 454ABD → A,D,B 전체 (852·854로 바뀐 뒤에도 같음)
                         </div>
                     </div>
                 </div>

@@ -79,6 +79,16 @@ export const resolveCodes = (camp, codes, pdd, changes, campNames) => {
     return { camp: list[0]?.camp || camp, codes: list.map((r) => r.code) };
 };
 
+// 그날 이 노선이 맡을 라우트. 전체코드가 있는 노선(452ABCD, 454ABD)은 평소 빼 두는 라우트(452D, 454B)를
+// 그날 맡은 다른 노선(452D+454B)이 없으면 — 비어 있거나 휴무면 — 함께 맡습니다.
+export const codesForDay = (route, workingRoutes) => {
+    const split = (text) => (text || '').split(',').map((c) => c.trim()).filter(Boolean);
+    const own = split(route.code);
+    if (!route.fullCode) return own;
+    const covered = new Set(workingRoutes.filter((r) => r.key !== route.key).flatMap((r) => split(r.code)));
+    return split(route.fullCode).filter((c) => own.includes(c) || !covered.has(c));
+};
+
 // 캠프별 기사 명단을 그 날짜 기준 캠프로. 캠프의 노선이 모두 한 캠프로 옮겨 가면 명단도 같이 옮깁니다.
 export const campDriversAt = (campDrivers, routes, pdd, changes, campNames) => {
     const result = {};
