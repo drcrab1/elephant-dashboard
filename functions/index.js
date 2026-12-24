@@ -10,21 +10,34 @@ const db = admin.firestore();
 setGlobalOptions({ region: 'asia-northeast3' });
 
 const ADMIN_EMAIL = 's01025144826@gmail.com';
-const ROUTE_COLUMNS = ['503AB', '503CD', '402CD', '001CD', '901CD', '452ABCD', '454ABD', '452D+454B', '323CD'];
+const DEFAULT_ROUTE_COUNT = 9; // 노선 열 개수 기본값 (스케줄 화면에서 노선 이름을 저장하면 그 개수를 씁니다)
 
-// CSV 한 줄을 콤마 기준으로 나누고 앞뒤 공백/따옴표를 정리합니다. (schedule.jsx와 동일한 규칙)
-const parseTodaysDriverNames = (csvText, todayLabel) => {
-    const rows = csvText.split('\n');
+// CSV → 칸 배열. "김성훈,김대건"처럼 따옴표 안에 쉼표가 있는 칸도 한 칸으로 읽습니다. (src/schedule-data.js와 같은 규칙)
+const splitCsv = (csv) => {
+    const rows = [[]];
+    let cell = '', quoted = false;
+    const endCell = () => { rows[rows.length - 1].push(cell.trim()); cell = ''; };
+    for (let i = 0; i < csv.length; i++) {
+        const ch = csv[i];
+        if (quoted) {
+            if (ch !== '"') cell += ch;
+            else if (csv[i + 1] === '"') { cell += '"'; i++; } else quoted = false;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ',') endCell();
+        else if (ch === '\n') { endCell(); rows.push([]); }
+        else if (ch !== '\r') cell += ch;
+    }
+    endCell();
+    return rows;
+};
+
+// 오늘 줄의 노선 칸(D열부터)에 적힌 기사 이름들. 두 명이 적힌 칸은 한 명씩 나눕니다.
+const parseTodaysDriverNames = (csvText, todayLabel, routeCount = DEFAULT_ROUTE_COUNT) => {
     const names = new Set();
-    rows.forEach((r) => {
-        const cols = r.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
-        if (cols.length < 12) return;
-        if (cols[0].replace(/\s+/g, '') === '출근일') return;
-        const rawDate = cols[0].replace(/\s+/g, '');
-        if (rawDate !== todayLabel) return;
-        ROUTE_COLUMNS.forEach((route, i) => {
-            const driverName = (cols[3 + i] || '').trim();
-            if (driverName) names.add(driverName);
+    splitCsv(csvText).forEach((cols) => {
+        if (cols[0].replace(/\s+/g, '') !== todayLabel) return;
+        cols.slice(3, 3 + routeCount).forEach((cell) => {
+            cell.split(/[,/+&]/).map((n) => n.trim()).filter((n) => n && n !== '휴무').forEach((n) => names.add(n));
         });
     });
     return Array.from(names);
@@ -315,6 +328,8 @@ exports.dailyTbmReminder = onSchedule({ schedule: 'every 10 minutes', timeZone: 
 
     const scheduleSettingsDoc = await db.collection('settings').doc('schedule').get();
     const csvUrl = scheduleSettingsDoc.exists ? scheduleSettingsDoc.data().csvUrl : '';
+    const routeColumns = scheduleSettingsDoc.exists ? scheduleSettingsDoc.data().routeColumns : null;
+    const routeCount = Array.isArray(routeColumns) && routeColumns.length > 0 ? routeColumns.length : DEFAULT_ROUTE_COUNT;
     if (!csvUrl) { await settingsRef.set({ lastSentDate: todayStr }, { merge: true }); return; }
 
     const todayLabel = `${now.getMonth() + 1}월${now.getDate()}일`;
@@ -322,7 +337,7 @@ exports.dailyTbmReminder = onSchedule({ schedule: 'every 10 minutes', timeZone: 
     try {
         const res = await fetch(csvUrl);
         const csvText = await res.text();
-        const driverNames = parseTodaysDriverNames(csvText, todayLabel);
+        const driverNames = parseTodaysDriverNames(csvText, todayLabel, routeCount);
         const emails = await resolveEmailsByName(driverNames);
         const tokenMap = await getTokensByEmail(emails);
         await sendToTokenMap(tokenMap, {
