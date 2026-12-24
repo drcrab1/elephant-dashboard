@@ -23,7 +23,8 @@ React 19 + Vite + Tailwind, Firebase(Auth/Firestore/Storage/Functions/FCM). 사�
 - `contracts.jsx` 계약관리(전자서명·동의서 별지 발송), `ui-components.jsx` 계약서 문구/PDF(`CONTRACT_ARTICLES` v1, `CONTRACT_ARTICLES_V2`) — 무거우니 첫 화면 파일(App·app-shell·home)에서 import하지 않습니다
 - `consent-forms.js` 개인정보 동의서 3종, `privacy-*.jsx` 개인정보 관리(점검·서약·교육·접속기록·사고·파기·실태점검 대응)
 - 안전보건: `safety.jsx` 본체(탭: 오늘 점검/제출 기록/문서·양식), `safety-checklist.jsx` 매일 점검, `safety-forms.jsx` 양식 11종(작성할 때만 로드), `safety-detail.jsx` 기록 상세·PDF(열 때만 로드), `safety-constants.js` 상수
-- `schedule-data.js` 배차표(구글 시트) 읽기 — 스케줄 화면과 홈이 같이 씀. `nav-intent.js` 화면 간 "바로 열기" 요청
+- `route-changes.js` 노선 변경표(PDD 날짜부터 옛 노선→새 노선·캠프). 쿠팡 노선 변경은 코드의 노선 이름을 고치지 말고 배차 변환기 > 기사·노선 관리 > '노선 변경 예정'에 공지 표를 붙여넣어 처리합니다. 저장: `settings/schedule`의 `routeChanges`, `campNames`
+- `schedule-data.js` 배차표(구글 시트) 읽기 — 스케줄 화면·홈·배차 변환기가 같이 씀. 열은 머리글 이름(옛·새 이름 모두)으로 찾고, 없으면 D열부터의 순서로 봅니다. `nav-intent.js` 화면 간 "바로 열기" 요청
 - `vehicles.jsx` 서류/차량관리, `members.jsx` 회원관리, `notifications.jsx` 알림/공지, `notification-prompt.jsx` 알림 권한 안내
 - `functions/index.js` 알림 함수, `setAccountDisabled`(퇴사 계정 차단), `logAccess`(접속기록 서버 기록)
 - `firestore.rules` 보안 규칙

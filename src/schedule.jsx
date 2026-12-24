@@ -2,7 +2,8 @@ import { notify } from './ui-feedback';
 import React, { useState, useEffect } from 'react';
 import { db } from './firebase';
 import { Icons } from './icons';
-import { DEFAULT_ROUTE_COLUMNS, parseScheduleCsv } from './schedule-data';
+import { DEFAULT_ROUTE_COLUMNS, parseScheduleCsv, pddOf, readRouteSettings } from './schedule-data';
+import { routeLabelBetween } from './route-changes';
 
 const ADMIN_EMAIL = 's01025144826@gmail.com';
 
@@ -51,6 +52,7 @@ const getLocalDateString = (d) => {
     const [isEditingUrl, setIsEditingUrl] = useState(false);
     const [tempUrl, setTempUrl] = useState('');
     const [routeColumns, setRouteColumns] = useState(DEFAULT_ROUTE_COLUMNS);
+    const [routeChanges, setRouteChanges] = useState(() => readRouteSettings().routeChanges);
     const [isEditingRoutes, setIsEditingRoutes] = useState(false);
     const [tempRoutes, setTempRoutes] = useState(DEFAULT_ROUTE_COLUMNS);
 
@@ -58,6 +60,7 @@ const getLocalDateString = (d) => {
 
     useEffect(() => {
         db.collection('settings').doc('schedule').get().then(doc => {
+            if (doc.exists) setRouteChanges(readRouteSettings(doc.data()).routeChanges);
             if (doc.exists && doc.data().csvUrl) {
                 setCsvUrl(doc.data().csvUrl);
                 setTempUrl(doc.data().csvUrl);
@@ -78,13 +81,13 @@ const getLocalDateString = (d) => {
         fetch(csvUrl)
             .then(res => res.text())
             .then(csv => {
-                setScheduleData(parseScheduleCsv(csv, routeColumns));
+                setScheduleData(parseScheduleCsv(csv, routeColumns, routeChanges));
             })
             .catch(e => {
                 console.error(e);
             })
             .finally(() => setIsLoading(false));
-    }, [csvUrl, startOfWeek, routeColumns]);
+    }, [csvUrl, startOfWeek, routeColumns, routeChanges]);
 
     const handleSaveUrl = async () => {
         try {
@@ -267,7 +270,7 @@ const getLocalDateString = (d) => {
                                 <th className="w-[70px] py-4.5 text-[13.5px] font-bold tracking-wider uppercase opacity-85">요일</th>
                                 {routeColumns.map((route) => (
                                     <th key={route} className="py-4.5 text-[13.5px] font-extrabold tracking-wider uppercase hover:bg-slate-800 transition-colors cursor-pointer">
-                                        {route}
+                                        {routeLabelBetween(route, pddOf(weekDates[0]), pddOf(weekDates[6]), routeChanges)}
                                     </th>
                                 ))}
                             </tr>

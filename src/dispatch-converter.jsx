@@ -3,6 +3,9 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from './firebase';
 import { Icons } from './icons';
 import * as XLSX from 'xlsx';
+import { csvDateLabel, parseScheduleCsv, pddOf, readRouteSettings } from './schedule-data';
+import { campDriversAt, resolveCodes, routeIdentity, routeLabelBetween } from './route-changes';
+import { RouteChangePanel } from './route-change-panel';
 
 const ADMIN_EMAIL = 's01025144826@gmail.com';
 
@@ -11,7 +14,7 @@ const BIZ_NO = '5283201250';
 const WAVE = 'WAVE1';
 const DEFAULT_ROTATION = 'D1,D2,F3';
 const DAYS_KR = ['일', '월', '화', '수', '목', '금', '토'];
-const CAMP_NAMES = ['송파4', '남양주4', '구리2', 'F_장안1'];
+const BASE_CAMPS = ['송파4', '남양주4', '구리2', 'F_장안1'];
 
 const DEFAULT_DRIVERS = [
     { name: '이성규', id: 'sg3249' }, { name: '임재섭', id: 'rianria0217' }, { name: '김선용', id: 'les830903' },
@@ -76,6 +79,11 @@ export const DispatchConverter = ({ user }) => {
     const tableWrapRef = useRef(null);
     const fileInputRef = useRef(null);
 
+    // 노선 변경표 (settings/schedule에 저장, 스케줄·홈 화면과 같이 씀)
+    const [routeChanges, setRouteChanges] = useState(() => readRouteSettings().routeChanges);
+    const [campNames, setCampNames] = useState(() => readRouteSettings().campNames);
+    const campOptions = Array.from(new Set([...BASE_CAMPS, ...routes.map(r => r.camp), ...routeChanges.flatMap(c => c.items.map(i => campNames[i.toCamp] || i.toCamp))]));
+
     // 스케줄관리(구글 시트)와 연동 — 같은 csvUrl 설정을 공유해서 배차 입력을 자동으로 채워줍니다.
     const [scheduleCsvUrl, setScheduleCsvUrl] = useState('');
     const [isSyncingSchedule, setIsSyncingSchedule] = useState(false);
@@ -93,7 +101,11 @@ export const DispatchConverter = ({ user }) => {
             setConfigLoaded(true);
         });
         db.collection('settings').doc('schedule').get().then(doc => {
-            if (doc.exists && doc.data().csvUrl) setScheduleCsvUrl(doc.data().csvUrl);
+            if (!doc.exists) return;
+            const saved = readRouteSettings(doc.data());
+            setRouteChanges(saved.routeChanges);
+            setCampNames(saved.campNames);
+            if (doc.data().csvUrl) setScheduleCsvUrl(doc.data().csvUrl);
         });
     }, []);
 
@@ -103,31 +115,19 @@ export const DispatchConverter = ({ user }) => {
         try {
             const res = await fetch(scheduleCsvUrl);
             const csv = await res.text();
-            const rows = csv.split('\n');
-            const weekKeys = new Set(Array.from({ length: 7 }, (_, i) => fmt(addDays(targetStart, i))));
+            const keyOf = {};
+            Array.from({ length: 7 }, (_, i) => addDays(targetStart, i)).forEach(d => { keyOf[csvDateLabel(d)] = fmt(d); });
             const updates = {};
-            rows.forEach(r => {
-                const cols = r.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
-                if (cols.length < 12) return;
-                if (cols[0].replace(/\s+/g, '') === '출근일') return;
-                const rawDate = cols[0].replace(/\s+/g, '');
-                const m = rawDate.match(/(\d+)월(\d+)일/);
-                if (!m) return;
-                const guessYear = targetStart.getFullYear();
-                const d = new Date(guessYear, Number(m[1]) - 1, Number(m[2]));
-                const dk = fmt(d);
-                if (!weekKeys.has(dk)) return;
-                targetRoutes.forEach((route, i) => {
-                    const driverName = (cols[3 + i] || '').trim();
-                    if (driverName) updates[`${dk}__${route.key}`] = driverName;
-                });
+            // 직접 "다시 불러오기"를 누르면 시트에서 지워진 칸도 비웁니다. 자동으로 불러올 때는 직접 입력한 칸을 지우지 않습니다.
+            parseScheduleCsv(csv, targetRoutes.map(r => r.key), routeChanges, { keepEmpty: !silent }).forEach(({ csvDate, route, driver }) => {
+                if (keyOf[csvDate]) updates[`${keyOf[csvDate]}__${route}`] = driver;
             });
             setSchedule(prev => ({ ...prev, ...updates }));
             setLastSyncedAt(new Date());
-            if (!silent) notify(`스케줄관리에서 ${Object.keys(updates).length}개 셀을 불러왔습니다.`);
+            if (!silent) notify(`배차표 시트에서 ${Object.values(updates).filter(Boolean).length}개 셀을 불러왔습니다.`);
         } catch (e) {
             console.error(e);
-            if (!silent) notify('스케줄 연동 실패: ' + e.message);
+            if (!silent) notify('배차표 시트 불러오기 실패: ' + e.message);
         } finally {
             setIsSyncingSchedule(false);
         }
@@ -151,6 +151,16 @@ export const DispatchConverter = ({ user }) => {
                 updatedBy: user.name
             }, { merge: true });
         } catch (e) { notify('설정 저장 실패: ' + e.message); }
+    };
+
+    const saveRouteChanges = async (nextChanges, nextNames) => {
+        try {
+            await db.collection('settings').doc('schedule').set({ routeChanges: nextChanges, campNames: nextNames }, { merge: true });
+            setRouteChanges(nextChanges);
+            setCampNames(nextNames);
+            setOutputRows(null); // 예전 이름으로 만든 결과를 내려받지 않도록 다시 만들게 합니다
+            return true;
+        } catch (e) { notify('노선 변경 저장 실패: ' + e.message); return false; }
     };
 
     const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(startDate, i)), [startDate]);
@@ -228,24 +238,30 @@ export const DispatchConverter = ({ user }) => {
             const pdd = addDays(date, 1);
             const pddStr = fmt(pdd);
             const dk = fmt(date);
+            // 노선 변경표를 업무일(PDD) 기준으로 적용한 캠프·라우트
+            const at = (camp, codes) => resolveCodes(camp, codes, pddStr, routeChanges, campNames);
             const assignments = {};
             for (const route of routes) {
                 const cv = getCellValue(dk, route.key);
                 if (!cv || cv === '휴무' || cv.trim() === '') continue;
                 const names = parseCellNames(cv);
                 if (route.splitCodes && names.length >= 2) {
+                    const split = at(route.camp, route.splitCodes);
                     names.forEach((name, idx) => {
                         const resolved = resolveDriverName(name);
-                        if (resolved && idx < route.splitCodes.length) assignments[resolved] = { camp: route.camp, routeCode: route.splitCodes[idx] };
+                        if (resolved && idx < split.codes.length) assignments[resolved] = { camp: split.camp, routeCode: split.codes[idx] };
                     });
                     continue;
                 }
+                const whole = at(route.camp, route.code.split(','));
                 for (const name of names) {
                     const resolved = resolveDriverName(name);
-                    if (resolved) assignments[resolved] = { camp: route.camp, routeCode: route.code };
+                    if (resolved) assignments[resolved] = { camp: whole.camp, routeCode: whole.codes.join(',') };
                 }
             }
-            for (const [camp, cd] of Object.entries(campDrivers)) {
+            const dayCampDrivers = campDriversAt(campDrivers, routes, pddStr, routeChanges, campNames);
+            Object.values(assignments).forEach(a => { if (!dayCampDrivers[a.camp]) dayCampDrivers[a.camp] = []; });
+            for (const [camp, cd] of Object.entries(dayCampDrivers)) {
                 const added = new Set();
                 for (const dn of cd) {
                     added.add(dn);
@@ -312,7 +328,7 @@ export const DispatchConverter = ({ user }) => {
                         const v = row[3 + i];
                         if (v && String(v).trim()) {
                             const hs = String(headers[i]).trim();
-                            const m = routes.find(r => r.key === hs);
+                            const m = routes.find(r => routeIdentity(r.key, routeChanges) === routeIdentity(hs, routeChanges));
                             if (m) { updates[`${dk}__${m.key}`] = String(v).trim(); count++; }
                         }
                     }
@@ -341,7 +357,7 @@ export const DispatchConverter = ({ user }) => {
         if (name.length >= 2) { const auto = name.slice(-2); if (!nextAbbrev[auto]) nextAbbrev[auto] = name; }
         const nextCampDrivers = { ...campDrivers };
         newDriverCamps.forEach(c => {
-            if (nextCampDrivers[c] && !nextCampDrivers[c].includes(name)) nextCampDrivers[c] = [...nextCampDrivers[c], name];
+            if (!(nextCampDrivers[c] || []).includes(name)) nextCampDrivers[c] = [...(nextCampDrivers[c] || []), name];
         });
         setDrivers(nextDrivers); setAbbrev(nextAbbrev); setCampDrivers(nextCampDrivers);
         saveConfig({ drivers: nextDrivers, abbrev: nextAbbrev, campDrivers: nextCampDrivers });
@@ -359,7 +375,7 @@ export const DispatchConverter = ({ user }) => {
         saveConfig({ drivers: nextDrivers, campDrivers: nextCampDrivers, abbrev: nextAbbrev });
     };
 
-    const [routeForm, setRouteForm] = useState({ key: '', camp: CAMP_NAMES[0], code: '', split: '', full: '' });
+    const [routeForm, setRouteForm] = useState({ key: '', camp: BASE_CAMPS[0], code: '', split: '', full: '' });
     const [routeEditIdx, setRouteEditIdx] = useState(null);
 
     const handleSubmitRoute = () => {
@@ -375,14 +391,14 @@ export const DispatchConverter = ({ user }) => {
         else { nextRoutes = routes.map((r, i) => i === routeEditIdx ? route : r); setRouteEditIdx(null); }
         setRoutes(nextRoutes);
         saveConfig({ routes: nextRoutes });
-        setRouteForm({ key: '', camp: CAMP_NAMES[0], code: '', split: '', full: '' });
+        setRouteForm({ key: '', camp: BASE_CAMPS[0], code: '', split: '', full: '' });
     };
     const handleEditRoute = (idx) => {
         const r = routes[idx];
         setRouteEditIdx(idx);
         setRouteForm({ key: r.key, camp: r.camp, code: r.code, split: r.splitCodes ? r.splitCodes.join(',') : '', full: r.fullCode || '' });
     };
-    const handleCancelRouteEdit = () => { setRouteEditIdx(null); setRouteForm({ key: '', camp: CAMP_NAMES[0], code: '', split: '', full: '' }); };
+    const handleCancelRouteEdit = () => { setRouteEditIdx(null); setRouteForm({ key: '', camp: BASE_CAMPS[0], code: '', split: '', full: '' }); };
     const handleDeleteRoute = async (idx) => {
         const r = routes[idx];
         if (!await confirmDialog(`${r.key} 노선을 삭제하시겠습니까?\n(이미 입력된 스케줄 데이터는 남아있지만 표에서 사라집니다)`)) return;
@@ -434,10 +450,10 @@ export const DispatchConverter = ({ user }) => {
                         {scheduleCsvUrl ? (
                             <>
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-green-50 text-green-700 text-xs font-bold border border-green-100">
-                                    🔗 스케줄관리와 연동됨{lastSyncedAt ? ` · ${lastSyncedAt.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })} 기준` : ''}
+                                    🔗 배차표(구글 시트)에서 자동으로 채움{lastSyncedAt ? ` · ${lastSyncedAt.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })} 기준` : ''}
                                 </span>
                                 <button onClick={() => syncFromSchedule(routes, startDate, false)} disabled={isSyncingSchedule} className="text-xs font-bold text-blue-600 hover:text-blue-700 disabled:opacity-50">
-                                    {isSyncingSchedule ? '불러오는 중...' : '↻ 스케줄에서 다시 불러오기'}
+                                    {isSyncingSchedule ? '불러오는 중...' : '↻ 시트에서 다시 불러오기'}
                                 </button>
                             </>
                         ) : (
@@ -457,8 +473,8 @@ export const DispatchConverter = ({ user }) => {
                                     <th className="py-3 px-2 text-[12px] font-bold">요일</th>
                                     {routes.map(r => (
                                         <th key={r.key} className="py-3 px-2 text-[12px] font-extrabold">
-                                            <div>{r.key}</div>
-                                            <div className="text-[12px] font-medium opacity-60">{r.camp}</div>
+                                            <div>{routeLabelBetween(r.key, pddOf(weekDates[0]), pddOf(weekDates[6]), routeChanges)}</div>
+                                            <div className="text-[12px] font-medium opacity-60">{Array.from(new Set([weekDates[0], weekDates[6]].map(d => resolveCodes(r.camp, r.code.split(','), pddOf(d), routeChanges, campNames).camp))).join(' → ')}</div>
                                         </th>
                                     ))}
                                 </tr>
@@ -555,6 +571,8 @@ export const DispatchConverter = ({ user }) => {
 
             {activeTab === 'manage' && (
                 <div className="space-y-6">
+                    <RouteChangePanel changes={routeChanges} campNames={campNames} onSave={saveRouteChanges} />
+
                     <div className="bg-white rounded-2xl border border-gray-100 p-5">
                         <h3 className="font-extrabold text-gray-800 mb-4">➕ 기사 추가</h3>
                         <div className="flex flex-wrap items-end gap-3">
@@ -573,7 +591,7 @@ export const DispatchConverter = ({ user }) => {
                             <div className="flex flex-col gap-1">
                                 <label className="text-xs font-bold text-gray-500">소속 캠프</label>
                                 <div className="flex gap-2 flex-wrap py-2">
-                                    {CAMP_NAMES.map(c => (
+                                    {campOptions.map(c => (
                                         <label key={c} className="flex items-center gap-1 text-xs font-bold text-gray-600 cursor-pointer">
                                             <input type="checkbox" checked={newDriverCamps.includes(c)} onChange={e => setNewDriverCamps(e.target.checked ? [...newDriverCamps, c] : newDriverCamps.filter(x => x !== c))} />
                                             {c}
@@ -617,7 +635,7 @@ export const DispatchConverter = ({ user }) => {
                             <div className="flex flex-col gap-1">
                                 <label className="text-xs font-bold text-gray-500">소속 캠프</label>
                                 <select value={routeForm.camp} onChange={e => setRouteForm({ ...routeForm, camp: e.target.value })} className="px-3 py-2 border border-gray-200 rounded-lg text-sm font-bold outline-none focus:border-blue-500">
-                                    {CAMP_NAMES.map(c => <option key={c} value={c}>{c}</option>)}
+                                    {campOptions.map(c => <option key={c} value={c}>{c}</option>)}
                                 </select>
                             </div>
                             <div className="flex flex-col gap-1">

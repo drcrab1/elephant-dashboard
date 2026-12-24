@@ -3,7 +3,8 @@ import { db, ADMIN_EMAIL } from './firebase';
 import { Icons } from './icons';
 import { Spinner } from './ui-kit';
 import { setNavIntent } from './nav-intent';
-import { loadSchedule, csvDateLabel, cellHasDriver } from './schedule-data';
+import { loadSchedule, csvDateLabel, cellHasDriver, pddOf } from './schedule-data';
+import { routeLabelAt } from './route-changes';
 import { SAFETY_RECURRING_TASKS, getPeriodKey, getDaysLeftInPeriod, URGENT_THRESHOLD, PERIOD_LABEL } from './safety-constants';
 
 // 홈 화면: 기사님에게는 "오늘 할 일", 대표님에게는 "처리할 일"을 먼저 보여줍니다.
@@ -65,12 +66,12 @@ const usePeriodLogs = () => {
 };
 
 const useSchedule = () => {
-    const [state, setState] = useState({ status: 'loading', linked: false, routeColumns: [], rows: [] });
+    const [state, setState] = useState({ status: 'loading', linked: false, routeColumns: [], routeChanges: [], rows: [] });
     useEffect(() => {
         let alive = true;
         loadSchedule()
             .then((data) => { if (alive) setState({ status: 'ready', ...data }); })
-            .catch(() => { if (alive) setState({ status: 'error', linked: false, routeColumns: [], rows: [] }); });
+            .catch(() => { if (alive) setState({ status: 'error', linked: false, routeColumns: [], routeChanges: [], rows: [] }); });
         return () => { alive = false; };
     }, []);
     return state;
@@ -151,11 +152,10 @@ const DriverHome = ({ user, setActivePage, contracts, vehicleDocs, workRecords }
     const pendingTrainings = usePendingTrainings(user.email, true);
 
     const now = new Date();
-    const todayLabel = csvDateLabel(now);
     const tomorrow = new Date(now); tomorrow.setDate(now.getDate() + 1);
-    const routesOn = (label) => Array.from(new Set(schedule.rows.filter((r) => r.csvDate === label && cellHasDriver(r.driver, user.name)).map((r) => r.route)));
-    const todayRoutes = routesOn(todayLabel);
-    const tomorrowRoutes = routesOn(csvDateLabel(tomorrow));
+    const routesOn = (date) => Array.from(new Set(schedule.rows.filter((r) => r.csvDate === csvDateLabel(date) && cellHasDriver(r.driver, user.name)).map((r) => routeLabelAt(r.route, pddOf(date), schedule.routeChanges))));
+    const todayRoutes = routesOn(now);
+    const tomorrowRoutes = routesOn(tomorrow);
 
     const myTasks = SAFETY_RECURRING_TASKS.filter((t) => t.perUser);
     const isDone = (task) => !!logs && logs.some((l) => l.taskId === task.id && l.email === user.email && l.periodKey === getPeriodKey(task.freq));
@@ -296,7 +296,7 @@ const AdminHome = ({ user, setActivePage, contracts, vehicleDocs, contacts, safe
                 const person = findPerson(token);
                 return { label: token, email: person ? person.email : null, done: person ? doneCountOf(person.email) : null };
             });
-            return { route, drivers };
+            return { route: routeLabelAt(route, pddOf(new Date()), schedule.routeChanges), drivers };
         }).filter((row) => row.drivers.length > 0);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [schedule, contacts, logs, todayKey]);
