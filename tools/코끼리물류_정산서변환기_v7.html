@@ -86,7 +86,17 @@ const BASE_PRICES={'001C':1140,'001D':1040,'323C':1070,'323D':1070,'402C':1160,'
 // 새 노선에 따로 정한 값이 없으면 기본 단가·변경 단가·기사별 조정액을 예전 노선에서 이어받습니다.
 const RENAMED_ROUTES={'852A':'452A','852B':'452B','852C':'452C','852D':'452D','854A':'454A','854B':'454B','854D':'454D','501C':'001C','501D':'001D','591C':'901C','591D':'901D'};
 function inheritRenamed(m){
-  if(m)Object.entries(RENAMED_ROUTES).forEach(([nw,old])=>{if(m[nw]===undefined&&m[old]!==undefined)m[nw]=m[old]});
+  // 두 이름은 같은 노선이므로 예전 노선 값이 있으면 항상 그 값을 따릅니다.
+  if(m)Object.entries(RENAMED_ROUTES).forEach(([nw,old])=>{if(m[old]!==undefined)m[nw]=m[old];else if(m[nw]!==undefined)m[old]=m[nw]});
+}
+// 한쪽 이름의 금액을 고치면 다른 이름도 같이 바꿉니다.
+function setLinked(m,rt,v,kind){
+  m[rt]=v;
+  Object.entries(RENAMED_ROUTES).forEach(([nw,old])=>{
+    const other=rt===nw?old:rt===old?nw:null;if(!other)return;
+    m[other]=v;
+    document.querySelectorAll(`[data-lk="${kind}|${other}"]`).forEach(x=>{x.value=v});
+  });
 }
 inheritRenamed(BASE_PRICES);
 const ID_NAME={};
@@ -171,9 +181,159 @@ function applySavedPrices(){
   splitRoutesByDate();
 }
 
+// 쿠팡 새 양식은 숫자가 "1,000"처럼 쉼표가 든 글자로 읽힙니다.
+function num(v){return Number(String(v==null?'':v).replace(/,/g,''))||0}
 function fmt(n){return n==null||isNaN(n)?'0':Number(n).toLocaleString('ko-KR')}
 function addLog(m,t='info'){S.logs.push({m,t,time:new Date().toLocaleTimeString()})}
 function getSheet(key){return S.data&&S.data._wb?S.data._wb.Sheets[S.data['_sheet_'+key]||key]:null}
+// ===== 수량 옮기기 =====
+// 다른 사람 아이디로 배송한 수량을 실제 일한 사람에게 옮깁니다. 원본 정산Raw는 고치지 않고,
+// 뺀 행(-)과 더한 행(+)을 덧붙여 계산하므로 단가·추가 인센티브·일자별 건수·단가 변경일이 모두 같이 따라갑니다.
+const MOVES_KEY='elephant-qty-moves';
+S.moves=[];S.moveRows=[];S.moveForm={date:'',from:'',route:'',qty:'',to:'',toName:''};
+const isDelivery=t=>t==='배송'||t==='수기반영'||t==='반품';
+function dayStr(v){ // 어떤 모양의 날짜든 2026-12-25 로
+  const p=n=>String(n).padStart(2,'0');
+  if(v instanceof Date){const t=new Date(v.getTime()+12*3600*1000);return `${t.getFullYear()}-${p(t.getMonth()+1)}-${p(t.getDate())}`}
+  const m=String(v||'').match(/(\d{4})\D+(\d{1,2})\D+(\d{1,2})/);
+  if(m)return `${m[1]}-${p(m[2])}-${p(m[3])}`;
+  const d=new Date(v);return isNaN(d)?'':`${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+}
+function dayLabel(k){ // 정산서 날짜(PDD) → 출근일 함께 표시
+  const [y,m,d]=k.split('-').map(Number),w=new Date(y,m-1,d-1);
+  return `출근 ${w.getMonth()+1}/${w.getDate()}(${'일월화수목금토'[w.getDay()]}) · 정산서 ${m}/${d}`;
+}
+function moveMonth(){ // 이 정산서의 달 = 가장 늦은 배송일의 달
+  const ds=(S.data['정산Raw']||[]).slice(1).filter(r=>isDelivery(String(r[0]||''))).map(r=>dayStr(r[3])).filter(Boolean).sort();
+  return ds.length?ds[ds.length-1].slice(0,7):'';
+}
+function loadMoves(){
+  try{S.moves=(JSON.parse(localStorage.getItem(MOVES_KEY)||'{}')[moveMonth()])||[]}catch(e){S.moves=[]}
+}
+function storeMoves(){
+  let all={};try{all=JSON.parse(localStorage.getItem(MOVES_KEY)||'{}')||{}}catch(e){}
+  all[moveMonth()]=S.moves;
+  try{localStorage.setItem(MOVES_KEY,JSON.stringify(all));return true}catch(e){return false}
+}
+function buildMoveRows(raw){
+  const src=raw.slice(1).filter(r=>isDelivery(String(r[0]||''))&&r[2]);
+  const pool=src.map(r=>({id:String(r[1]).trim(),route:String(r[2]).trim(),day:dayStr(r[3]),date:r[3],qty:num(r[7]),up:num(r[9]),ai:num(r[10])})).filter(x=>x.qty>0);
+  const out=[];
+  const add=(id,x,q,sign)=>{
+    out.push(['수기반영',id,x.route,x.date,'','','',sign*q,0,x.up,x.ai,sign*q*x.up,sign*q*x.ai,sign*q*(x.up+x.ai)]);
+    if(sign>0)pool.push({...x,id,qty:q});
+  };
+  S.moves.forEach(mv=>{
+    mv.err='';
+    if(mv.from){
+      const have=pool.filter(x=>x.id===mv.from&&x.route===mv.route&&x.day===mv.date&&x.qty>0);
+      const total=have.reduce((s,x)=>s+x.qty,0);
+      if(total<mv.qty){mv.err=`정산서에 ${total}개뿐이라 적용하지 않았습니다`;return}
+      let left=mv.qty;
+      have.forEach(x=>{const q=Math.min(left,x.qty);if(!q)return;x.qty-=q;left-=q;add(mv.from,x,q,-1);if(mv.to)add(mv.to,x,q,1)});
+    }else{
+      // 정산서에 아예 없는 수량 추가: 단가·인센티브는 같은 노선(없으면 같은 날)의 값을 씁니다
+      const same=RENAMED_ROUTES[mv.route]||mv.route,key=rt=>RENAMED_ROUTES[rt]||rt;
+      const ref=pool.find(x=>x.route===mv.route&&x.day===mv.date)||pool.find(x=>key(x.route)===same)||pool.find(x=>x.day===mv.date)||{up:0,ai:0};
+      const day=pool.find(x=>x.day===mv.date);
+      add(mv.to,{route:mv.route,day:mv.date,date:day?day.date:mv.date,up:key(ref.route)===same?ref.up:0,ai:ref.ai},mv.qty,1);
+    }
+  });
+  S.moveRows=out;
+  return out;
+}
+// 옮긴 뒤 다시 계산하되, 화면에서 고친 이름·조정액·공제는 그대로 둡니다
+function recalcMoves(){
+  S.keep=S.keep||{};
+  S.drivers.forEach(d=>{S.keep[d.id]={name:d.name,adjustments:d.adjustments,deductions:d.deductions,priceChange:d.priceChange,_insGoyang:d._insGoyang,_insSanjae:d._insSanjae}});
+  const n=S.logs.length;
+  processDrivers();
+  S.drivers.forEach(d=>{
+    const k=S.keep[d.id],sv=S.savedPrices&&S.savedPrices[d.id];
+    if(k)Object.assign(d,k);
+    else if(sv){d.name=d.name||sv.name||'';d.adjustments={...(sv.adj||{})};d.deductions=(sv.ded||[]).map(x=>({...x}));if(sv.priceChange)d.priceChange={enabled:!!sv.priceChange.enabled,date:sv.priceChange.date||'',adjAfter:{...(sv.priceChange.adjAfter||{})}}}
+    if(!d.name&&!d.id.includes('@'))d.name=d.id;
+  });
+  splitRoutesByDate();
+  S.logs.length=n; // 같은 처리 기록이 되풀이해 쌓이지 않게
+}
+function driverLabel(id){
+  if(!id)return '(정산서에 없음)';
+  const d=S.drivers.find(x=>x.id===id),nm=(d&&d.name)||(S.keep&&S.keep[id]&&S.keep[id].name)||(S.savedPrices&&S.savedPrices[id]&&S.savedPrices[id].name)||'';
+  return nm&&nm!==id?`${nm} (${id})`:id;
+}
+function availableQty(id,date,route){ // 지금까지 옮긴 것까지 반영한 남은 수량
+  return S.data['정산Raw'].slice(1).concat(S.moveRows).filter(r=>isDelivery(String(r[0]||''))&&String(r[1]).trim()===id&&dayStr(r[3])===date&&(!route||String(r[2]).trim()===route)).reduce((s,r)=>s+num(r[7]),0);
+}
+function movesHTML(){
+  const f=S.moveForm,rows=S.data['정산Raw'].slice(1).concat(S.moveRows).filter(r=>isDelivery(String(r[0]||''))&&r[2]);
+  const days=[...new Set(rows.map(r=>dayStr(r[3])).filter(Boolean))].sort();
+  const ids=[...new Set([...S.drivers.map(d=>d.id),...rows.map(r=>String(r[1]).trim())])].filter(id=>id&&!id.includes('영업점')&&!id.includes('에코백'));
+  const opt=(v,l,c)=>`<option value="${esc(v)}" ${v===c?'selected':''}>${esc(l)}</option>`;
+  const fromIds=f.date?ids.filter(id=>availableQty(id,f.date)>0):ids;
+  const routes=f.from==='-'?[...ROUTES].sort():(f.from&&f.date?[...new Set(rows.filter(r=>String(r[1]).trim()===f.from&&dayStr(r[3])===f.date).map(r=>String(r[2]).trim()))].filter(rt=>availableQty(f.from,f.date,rt)>0).sort():[]);
+  const box='background:#0a0a10;border:1px solid #333;border-radius:6px;padding:8px 10px;color:#e0e0e0;font-family:inherit;font-size:13px;width:100%;box-sizing:border-box';
+  const fld=(l,x)=>`<label style="display:block;font-size:12px;color:#999"><span style="display:block;margin-bottom:4px">${l}</span>${x}</label>`;
+  let h=`<div class="sec-t"><span class="n">🔁</span> 수량 옮기기</div>
+    <p class="help" style="margin-bottom:12px">다른 사람 아이디로 배송한 수량을 실제로 일한 사람에게 옮깁니다. 금액은 <b>받는 사람의 단가</b>로 다시 계산되고, 추가 인센티브도 같이 옮겨집니다.<br>
+    프레쉬백 회수 금액과 분실파손은 옮겨지지 않습니다. 옮긴 내용은 이 정산서의 달에 저장되어, 같은 달 파일을 다시 올려도 그대로 적용됩니다.</p>
+    <div class="dc"><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px">
+    ${fld('1. 날짜',`<select id="mvDate" style="${box}" onchange="mvSet('date',this.value)"><option value="">고르세요</option>${days.map(d=>opt(d,dayLabel(d),f.date)).join('')}</select>`)}
+    ${fld('2. 정산서에 잡힌 아이디',`<select id="mvFrom" style="${box}" onchange="mvSet('from',this.value)"><option value="">고르세요</option>${fromIds.map(i=>opt(i,driverLabel(i)+(f.date?` · ${fmt(availableQty(i,f.date))}개`:''),f.from)).join('')}${opt('-','정산서에 없는 수량 추가',f.from)}</select>`)}
+    ${fld('3. 노선',`<select id="mvRoute" style="${box}" onchange="mvSet('route',this.value)"><option value="">고르세요</option>${routes.map(r=>opt(r,f.from==='-'?r:`${r} · ${fmt(availableQty(f.from,f.date,r))}개`,f.route)).join('')}</select>`)}
+    ${fld('4. 옮길 수량',`<input id="mvQty" type="number" min="1" style="${box}" value="${esc(f.qty)}" oninput="S.moveForm.qty=this.value">`)}
+    ${fld('5. 실제로 일한 사람',`<select id="mvTo" style="${box}" onchange="mvSet('to',this.value)"><option value="">고르세요</option>${ids.filter(i=>i!==f.from).map(i=>opt(i,driverLabel(i),f.to)).join('')}${opt('+','목록에 없는 사람 (이름 입력)',f.to)}${f.from&&f.from!=='-'?opt('-','아무에게도 주지 않고 빼기만',f.to):''}</select>`)}
+    ${f.to==='+'?fld('이름',`<input id="mvName" style="${box}" value="${esc(f.toName)}" oninput="S.moveForm.toName=this.value" placeholder="예: 홍길동">`):''}
+    </div>${S.moveMsg?`<div style="color:#ff9800;font-size:12px;margin-top:10px">${esc(S.moveMsg)}</div>`:''}
+    <div class="save-bar"><button class="primary" onclick="mvAdd()">적용</button></div></div>`;
+  if(S.moves.length){
+    h+=`<table class="pt" style="margin-top:14px"><thead><tr><th>날짜</th><th>노선</th><th>수량</th><th>정산서 아이디</th><th>→ 실제 일한 사람</th><th></th></tr></thead><tbody>`;
+    S.moves.forEach((m,i)=>{h+=`<tr><td>${dayLabel(m.date)}</td><td>${esc(m.route)}</td><td>${fmt(m.qty)}</td><td>${esc(driverLabel(m.from))}</td><td>${m.to?esc(driverLabel(m.to)):'(빼기만)'}${m.err?`<div style="color:#ff5252;font-size:11px">⚠️ ${esc(m.err)}</div>`:''}</td><td><button class="add" onclick="mvDel(${i})">되돌리기</button></td></tr>`});
+    h+=`</tbody></table>`;
+  }else h+=`<p class="help" style="margin-top:12px">아직 옮긴 수량이 없습니다.</p>`;
+  return h;
+}
+window.mvSet=function(k,v){
+  const f=S.moveForm;f[k]=v;S.moveMsg='';
+  if(k==='date'&&f.from&&f.from!=='-'&&!(availableQty(f.from,v)>0))f.from='';
+  if(k==='date'||k==='from'){f.route='';f.qty=''}
+  if(k==='from'&&(f.to===v||(v==='-'&&f.to==='-')))f.to='';
+  if(k==='route')f.qty=v&&f.from!=='-'?availableQty(f.from,f.date,v):'';
+  render();
+};
+window.mvAdd=function(){
+  const f=S.moveForm,qty=Number(f.qty),fail=m=>{S.moveMsg=m;render()};
+  if(!f.date||!f.from||!f.route||!f.to)return fail('날짜, 아이디, 노선, 실제로 일한 사람을 모두 골라 주세요.');
+  if(!Number.isInteger(qty)||qty<=0)return fail('옮길 수량을 1 이상의 숫자로 적어 주세요.');
+  const from=f.from==='-'?'':f.from;
+  if(from&&qty>availableQty(from,f.date,f.route))return fail(`그날 그 노선에는 ${availableQty(from,f.date,f.route)}개만 있습니다.`);
+  let to=f.to==='-'?'':f.to;
+  if(f.to==='+'){
+    to=f.toName.trim().replace(/[\\/:*?"'<>|\[\]]/g,'').slice(0,31);
+    if(!to||to.startsWith('_'))return fail('이름을 적어 주세요.');
+    const ex=S.drivers.find(d=>d.name===to);if(ex)to=ex.id;
+    if(to===from)return fail('같은 사람에게는 옮길 수 없습니다.');
+  }
+  S.moves.push({date:f.date,from,route:f.route,qty,to});
+  const ok=storeMoves();recalcMoves();
+  addLog(`수량 옮김: ${dayLabel(f.date)} ${f.route} ${fmt(qty)}개, ${driverLabel(from)} → ${to?driverLabel(to):'(빼기만)'}`,'ok');
+  if(!ok)addLog('옮긴 내용을 저장하지 못했습니다. 이 화면을 닫으면 사라집니다.','warn');
+  S.moveForm={date:f.date,from:'',route:'',qty:'',to:'',toName:''};S.moveMsg='';render();
+};
+window.mvDel=function(i){
+  const m=S.moves.splice(i,1)[0];storeMoves();recalcMoves();
+  addLog(`수량 옮기기 되돌림: ${dayLabel(m.date)} ${m.route} ${fmt(m.qty)}개`,'info');render();
+};
+function createMovesSheet(wb,C,bdr){
+  const ws=wb.addWorksheet('수량조정');
+  ws.columns=[{width:3},{width:13},{width:13},{width:10},{width:10},{width:28},{width:28},{width:30}];
+  ['출근일','정산서 날짜','라우트','수량','정산서 아이디','실제 일한 사람','비고'].forEach((t,i)=>setCell(ws,2,i+2,t,{bold:true,align:'center',fill:C.hdrFill,border:bdr}));
+  S.moves.forEach((m,i)=>{
+    const [y,mo,d]=m.date.split('-').map(Number),w=dayStr(new Date(y,mo-1,d-1));
+    [w,m.date,m.route,m.qty,driverLabel(m.from),m.to?driverLabel(m.to):'(빼기만)',m.err||''].forEach((v,c)=>setCell(ws,i+3,c+2,v,{align:'center',border:bdr,numFmt:c===3?'#,##0':undefined}));
+  });
+}
+
 // ===== PARSE =====
 function parseFile(file){
   // 파일 확장자 체크
@@ -206,6 +366,10 @@ function parseFile(file){
         }
       }
       try{processDrivers()}catch(e2){addLog('processDrivers 오류: '+e2.message,'warn');console.error(e2)}
+      S.keep={};
+      S.drivers.forEach(d=>{if(!d.name&&!d.id.includes('@'))d.name=d.id});
+      if(S.moves.length)addLog(`저장해 둔 수량 옮기기 ${S.moves.length}건을 적용했습니다. "수량 옮기기" 탭에서 확인하세요.`,'ok');
+      S.moves.filter(m=>m.err).forEach(m=>addLog(`수량 옮기기 미적용: ${dayLabel(m.date)} ${m.route} ${fmt(m.qty)}개 — ${m.err}`,'warn'));
       try{applySavedPrices()}catch(e3){addLog('applySavedPrices 오류: '+e3.message,'warn');console.error(e3)}
       render();
     }catch(err){S.file=file;addLog('파싱 오류: '+err.message,'warn');console.error(err);render()}
@@ -215,7 +379,9 @@ function parseFile(file){
 }
 
 function processDrivers(){
-  const raw=S.data['정산Raw'];if(!raw||raw.length<2)return;
+  const rawSrc=S.data['정산Raw'];if(!rawSrc||rawSrc.length<2)return;
+  loadMoves();
+  const raw=rawSrc.concat(buildMoveRows(rawSrc)); // 옮긴 수량을 더하고 뺀 행을 뒤에 붙여 같은 계산을 태웁니다
   const srcSheet=getSheet('정산Raw');
 
   // 1) 정산Raw에서 프레쉬백 O열 직접 읽기 (sheet_to_json이 빈 열 잘라먹는 문제 방지)
@@ -267,9 +433,9 @@ function processDrivers(){
   const dm={};
   for(let i=1;i<raw.length;i++){
     const row=raw[i],type=String(row[0]||''),id=String(row[1]||'').trim(),route=String(row[2]||'').trim();
-    const qty=Number(row[7])||0,ret=Number(row[8])||0,up=Number(row[9])||0;
-    const ai=Number(row[10])||0,baseAmt=Number(row[11])||0,aiAmt=Number(row[12])||0;
-    const total=Number(row[13])||0;
+    const qty=num(row[7]),ret=num(row[8]),up=num(row[9]);
+    const ai=num(row[10]),baseAmt=num(row[11]),aiAmt=num(row[12]);
+    const total=num(row[13]);
     if(!id||id.includes('영업점'))continue;
     if(!dm[id])dm[id]={id,routes:{},totalQty:0,totalRet:0,totalBaseAmt:0,totalAiAmt:0,totalAmt:0,rawRows:[],incentiveRates:{}};
     const d=dm[id];
@@ -372,6 +538,10 @@ function splitRoutesByDate(){
     if(!idRows[id])idRows[id]=[];
     idRows[id].push({route,date:dd,qty});
   }
+  (S.moveRows||[]).forEach(r=>{
+    const [y,m,d]=dayStr(r[3]).split('-').map(Number);
+    (idRows[r[1]]=idRows[r[1]]||[]).push({route:r[2],date:new Date(y,m-1,d),qty:r[7]});
+  });
 
   S.drivers.forEach(dr=>{
     const effDateStr=getEffectiveChangeDate(dr);
@@ -442,6 +612,7 @@ async function generateOutput(){
   // --- 단가 ---
   createPriceSheet(wb,C,allBorders);
   addLog('단가 시트 생성','ok');
+  if(S.moves.length){createMovesSheet(wb,C,allBorders);addLog('수량조정 시트 생성','ok')}
 
   // --- 합계 ---
   createSummarySheet(wb,C,allBorders,driverFinalRows);
@@ -688,7 +859,7 @@ function createDriverSheet(wb,dr,C,bdr){
       if(dtv instanceof Date)key=`${dtv.getFullYear()}-${String(dtv.getMonth()+1).padStart(2,'0')}-${String(dtv.getDate()).padStart(2,'0')}`;
       else key=String(dtv||'').trim();
       if(!key)return;
-      dailyQty[key]=(dailyQty[key]||0)+(Number(row[7])||0);
+      dailyQty[key]=(dailyQty[key]||0)+num(row[7]);
     }
   });
   const dailyKeys=Object.keys(dailyQty).sort((a,b)=>{
@@ -1193,6 +1364,7 @@ function render(){
     // 탭 이동 바
     h+=`<div class="tabs">
       <div class="tab ${S.tab==='drivers'?'on':''}" onclick="sTab('drivers')">기사별 단가 설정</div>
+      <div class="tab ${S.tab==='moves'?'on':''}" onclick="sTab('moves')">수량 옮기기${S.moves.length?` (${S.moves.length})`:''}</div>
       <div class="tab ${S.tab==='prices'?'on':''}" onclick="sTab('prices')">기본 단가표</div>
       <div class="tab ${S.tab==='insurance'?'on':''}" onclick="sTab('insurance')">보험료 적용</div>
       <div class="tab ${S.tab==='change'?'on':''}" onclick="sTab('change')">단가 변경${S.priceChange.enabled?' ✅':''}</div>
@@ -1228,7 +1400,7 @@ function render(){
             const diff=rd.cp-dp;
             h+=`<tr><td>${rt}</td><td>${fmt(rd.qty)}</td><td style="color:#666">${fmt(rd.cp)}</td>
               <td>${fmt(bp)}</td>
-              <td><input type="number" value="${adj}" onchange="uAdj(${di},'${rt}',this.value)" style="width:60px"></td>
+              <td><input type="number" value="${adj}" data-lk="a${di}|${rt}" onchange="uAdj(${di},'${rt}',this.value)" style="width:60px"></td>
               <td style="color:#4fc3f7;font-weight:600">${fmt(dp)}</td>
               <td style="color:${diff>0?'#4caf50':'#ff5252'}">${fmt(diff)}×${fmt(rd.qty)}=${fmt(diff*rd.qty)}</td></tr>`;
           });
@@ -1253,7 +1425,7 @@ function render(){
               const curAdj=dr.adjustments[rt]||0;
               const afterAdj=(dpc.adjAfter&&dpc.adjAfter[rt]!=null)?dpc.adjAfter[rt]:curAdj;
               h+=`<tr><td>${rt}</td><td style="color:#666">${fmt(curAdj)}</td><td style="color:#444">→</td>
-                <td><input type="number" value="${afterAdj}" onchange="uDriverPA(${di},'${rt}',this.value)" style="width:70px"></td></tr>`;
+                <td><input type="number" value="${afterAdj}" data-lk="d${di}|${rt}" onchange="uDriverPA(${di},'${rt}',this.value)" style="width:70px"></td></tr>`;
             });
             h+=`</tbody></table>`;
           }
@@ -1273,6 +1445,9 @@ function render(){
       });
       h+=`</div>`;
 
+    }else if(S.tab==='moves'){
+      h+=movesHTML();
+
     }else if(S.tab==='prices'){
       const cp={};
       S.drivers.forEach(d=>Object.entries(d.routes).forEach(([rt,rd])=>{if(rd.cp>0)cp[rt]=rd.cp}));
@@ -1282,7 +1457,7 @@ function render(){
       ROUTES.forEach(rt=>{
         const c=cp[rt]||'-';const d=c!=='-'?S.prices[rt]-c:'-';
         h+=`<tr><td style="font-weight:600">${rt}</td>
-          <td><input type="number" value="${S.prices[rt]}" onchange="uP('${rt}',this.value)"></td>
+          <td><input type="number" value="${S.prices[rt]}" data-lk="p|${rt}" onchange="uP('${rt}',this.value)"></td>
           <td style="color:#555">${c!=='-'?fmt(c):'-'}</td>
           <td style="color:${d>0?'#4caf50':d<0?'#ff5252':'#555'}">${d!=='-'?fmt(d):'-'}</td></tr>`;
       });
@@ -1318,7 +1493,7 @@ function render(){
           h+=`<tr><td style="font-weight:600">${rt}</td>
             <td>${fmt(old)}</td>
             <td style="color:#444">→</td>
-            <td><input type="number" value="${nw}" onchange="uPA('${rt}',this.value)"></td>
+            <td><input type="number" value="${nw}" data-lk="c|${rt}" onchange="uPA('${rt}',this.value)"></td>
             <td style="color:${diff>0?'#4caf50':diff<0?'#ff5252':'#555'};font-weight:600">${diff>0?'+':''}${fmt(diff)}</td></tr>`;
         });
         h+=`</tbody></table>`;
@@ -1426,8 +1601,8 @@ function setupDZ(){
 // ===== EVENTS =====
 window.hFile=e=>{const f=e.target.files[0];if(f)parseFile(f)};
 window.sTab=t=>{S.tab=t;render()};
-window.uP=(rt,v)=>{S.prices[rt]=Number(v)||0};
-window.uAdj=(di,rt,v)=>{S.drivers[di].adjustments[rt]=Number(v)||0};
+window.uP=(rt,v)=>{setLinked(S.prices,rt,Number(v)||0,'p')};
+window.uAdj=(di,rt,v)=>{setLinked(S.drivers[di].adjustments,rt,Number(v)||0,'a'+di)};
 window.tog=id=>{S.open[id]=!S.open[id];render()};
 window.aDed=di=>{if(!S.drivers[di].deductions)S.drivers[di].deductions=[];S.drivers[di].deductions.push({name:'',amount:0});render()};
 window.rDed=(di,ddi)=>{S.drivers[di].deductions.splice(ddi,1);render()};
@@ -1446,7 +1621,7 @@ window.setPCDate=function(val){
   if(S.priceChange.enabled&&val&&S.data)splitRoutesByDate();
   render();
 };
-window.uPA=function(rt,v){S.priceChange.pricesAfter[rt]=Number(v)||0};
+window.uPA=function(rt,v){setLinked(S.priceChange.pricesAfter,rt,Number(v)||0,'c')};
 window.applyChangedAsBase=async function(){
   if(!window.confirm('지금 "변경 단가"에 입력된 값을 새 기본 단가로 적용할까요?\n(기존 기본 단가표는 이 값으로 덮어써지고, 단가 변경 설정은 초기화됩니다)'))return;
   ROUTES.forEach(rt=>{
@@ -1476,7 +1651,7 @@ window.uDriverPA=function(di,rt,v){
   const dr=S.drivers[di];
   if(!dr.priceChange)dr.priceChange={enabled:false,date:'',adjAfter:{}};
   if(!dr.priceChange.adjAfter)dr.priceChange.adjAfter={};
-  dr.priceChange.adjAfter[rt]=Number(v)||0;
+  setLinked(dr.priceChange.adjAfter,rt,Number(v)||0,'d'+di);
 };
 
 window.hIns=function(e,type){const f=e.target.files[0];if(f)parseInsurance(f,type)};
